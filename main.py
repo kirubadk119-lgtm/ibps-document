@@ -354,29 +354,47 @@ async function inspectPage() {
             Download verified PDF</button>`;
         }
 
-        html += `<h3>PDF candidates (${lastCandidates.length})</h3>`;
+       
+const verified = lastCandidates.filter(c => c.downloadable);
+const rejected = lastCandidates.filter(c => !c.downloadable);
 
-        if (!lastCandidates.length) {
-            html += "<p>No explicit PDF candidates were found.</p>";
-        }
+html += `<h3>Verified PDF files (${verified.length})</h3>`;
 
-        lastCandidates.forEach((c, i) => {
-            html += `<div class="item">
-            <b>Candidate ${i + 1}</b><br>
-            <span class="${c.downloadable ? "good" : "bad"}">
-            ${escapeHtml(c.message)}
-            </span><br>
-            <span class="small">HTTP: ${escapeHtml(c.status)}
-            | Type: ${escapeHtml(c.content_type)}</span><br>
-            <a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">
-            Open candidate</a><br>
-            <span class="small">Source: ${escapeHtml(c.source)}</span><br>
-            ${c.downloadable ?
-            `<button onclick="downloadUrl('${encodeURIComponent(c.url)}')">
-            Download original PDF</button>` :
-            `<button disabled>Download unavailable</button>`}
-            </div>`;
-        });
+if (verified.length === 0) {
+    html += `<div class="item">
+        <span class="bad">No publicly accessible PDF found.</span>
+        <p class="small">
+        No candidate returned a verified PDF signature.
+        </p>
+    </div>`;
+}
+
+verified.forEach((c, i) => {
+    html += `<div class="item">
+        <b>Verified PDF ${i + 1}</b><br>
+        <span class="good">PDF signature verified</span><br>
+        <span class="small">${escapeHtml(c.url)}</span><br>
+        <button onclick="downloadUrl('${encodeURIComponent(c.url)}')">
+        Download original PDF</button>
+    </div>`;
+});
+
+html += `<h3>Rejected candidates (${rejected.length})</h3>`;
+
+rejected.forEach((c, i) => {
+    html += `<div class="item">
+        <b>Rejected candidate ${i + 1}</b><br>
+        <span class="bad">${escapeHtml(c.message)}</span><br>
+        <span class="small">
+        HTTP: ${escapeHtml(c.status)}
+        | Type: ${escapeHtml(c.content_type)}
+        </span><br>
+        <span class="small">${escapeHtml(c.url)}</span><br>
+        <span class="small">
+        Source: ${escapeHtml(c.source)}
+        </span>
+    </div>`;
+});
 
         html += `<h3>Viewer references</h3>`;
         html += `<p>${escapeHtml((data.viewer_references || []).length)} reference(s) found.</p>`;
@@ -459,18 +477,28 @@ async def inspect(request: InspectRequest):
 
     markers = protected_marker(text)
 
-    if markers:
-        message = (
-            "The initial HTML response contains a protected-content marker. "
-            "No access restriction has been bypassed."
-        )
-    elif validated:
-        message = (
-            "Potential PDF references were found and individually checked. "
-            "Only candidates with a verified PDF signature can be downloaded."
-        )
-    else:
-        message = "No explicit PDF resource was found in the accessible HTML."
+    
+verified_count = sum(1 for item in validated if item["downloadable"])
+
+if markers and verified_count == 0:
+    message = (
+        "PROTECTED HTML RESPONSE: The page contains a protected-content "
+        "marker. No publicly accessible PDF was verified."
+    )
+elif verified_count > 0:
+    message = (
+        f"{verified_count} publicly accessible PDF resource(s) "
+        "verified successfully."
+    )
+elif markers:
+    message = (
+        "Protected-content marker detected. No verified PDF resource found."
+    )
+else:
+    message = (
+        "No publicly accessible PDF resource was verified on this page."
+    )
+
 
     return {
         "requested_url": request.url,
