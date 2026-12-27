@@ -10,12 +10,14 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Universal Document Inspector")
+app = FastAPI(title="Universal Document Inspector v3")
 
 ALLOWED_HOST = "ibps.in"
 TIMEOUT = 25
 MAX_BYTES = 25 * 1024 * 1024
+MAX_SCRIPT_BYTES = 500 * 1024
 MAX_CANDIDATES = 20
+MAX_SCRIPTS = 8
 
 HEADERS = {
     "User-Agent": (
@@ -26,9 +28,9 @@ HEADERS = {
 }
 
 
-# --------------------------------------------------
-# URL VALIDATION
-# --------------------------------------------------
+# ==================================================
+# URL SECURITY
+# ==================================================
 
 def allowed_url(url):
     try:
@@ -64,9 +66,9 @@ def clean_url(base_url, value):
     return absolute
 
 
-# --------------------------------------------------
+# ==================================================
 # HTML PARSER
-# --------------------------------------------------
+# ==================================================
 
 class PageParser(HTMLParser):
 
@@ -131,15 +133,15 @@ class PageParser(HTMLParser):
                 attrs["src"]
             )
 
-            if script_url:
+            if script_url and script_url not in self.scripts:
                 self.scripts.append(script_url)
 
 
-# --------------------------------------------------
-# SCRIPT / SOURCE CANDIDATE EXTRACTION
-# --------------------------------------------------
+# ==================================================
+# EXPLICIT PDF URL EXTRACTION
+# ==================================================
 
-def extract_script_candidates(source, base_url):
+def extract_pdf_candidates(source, base_url, source_name):
 
     found = []
 
@@ -155,7 +157,7 @@ def extract_script_candidates(source, base_url):
         if url:
             found.append({
                 "url": url,
-                "source": "Explicit .pdf string in page source",
+                "source": source_name,
                 "tag": None,
                 "attribute": None,
             })
@@ -163,9 +165,9 @@ def extract_script_candidates(source, base_url):
     return found
 
 
-# --------------------------------------------------
+# ==================================================
 # PROTECTED CONTENT DETECTION
-# --------------------------------------------------
+# ==================================================
 
 def protected_marker(source):
 
@@ -184,9 +186,9 @@ def protected_marker(source):
     ]
 
 
-# --------------------------------------------------
+# ==================================================
 # FETCH OFFICIAL PAGE
-# --------------------------------------------------
+# ==================================================
 
 async def fetch_page(url):
 
@@ -227,9 +229,160 @@ async def fetch_page(url):
     return response
 
 
-# --------------------------------------------------
-# VERIFY PDF CANDIDATE
-# --------------------------------------------------
+# ==================================================
+# FETCH PUBLIC SCRIPT TEXT
+# ==================================================
+
+async def fetch_script_text(url):
+
+    result = {
+        "url": url,
+        "status": None,
+        "content_type": "",
+        "bytes_read": 0,
+        "success": False,
+        "message": "",
+        "text": "",
+    }
+
+    if not allowed_url(url):
+        result["message"] = "URL outside permitted IBPS domain."
+        return result
+
+    try:
+        async with httpx.AsyncClient(
+            headers=HEADERS,
+            timeout=TIMEOUT,
+            follow_redirects=True,
+            max_redirects=6,
+        ) as client:
+
+            async with client.stream("GET", url) as response:
+
+                result["status"] = response.status_code
+                result["content_type"] = response.headers.get(
+                    "content-type", ""
+                )
+
+                if not allowed_url(str(response.url)):
+                    result["message"] = (
+                        "Redirect outside IBPS domain rejected."
+                    )
+                    return result
+
+                if response.status_code != 200:
+                    result["message"] = (
+                        f"HTTP {response.status_code}."
+                    )
+                    return result
+
+                chunks = []
+                total = 0
+
+                async for chunk in response.aiter_bytes():
+
+                    remaining = MAX_SCRIPT_BYTES - total
+
+                    if remaining <= 0:
+                        break
+
+                    chunk = chunk[:remaining]
+                    chunks.append(chunk)
+                    total += len(chunk)
+
+                    if total >= MAX_SCRIPT_BYTES:
+                        break
+
+                raw = b"".join(chunks)
+
+                result["bytes_read"] = len(raw)
+                result["text"] = raw.decode(
+                    "utf-8",
+                    errors="replace"
+                )
+                result["success"] = True
+
+                if len(raw) >= MAX_SCRIPT_BYTES:
+                    result["message"] = (
+                        "Script inspected up to the configured size limit."
+                    )
+                else:
+                    result["message"] = (
+                        "Public script text retrieved successfully."
+                    )
+
+    except httpx.TimeoutException:
+        result["message"] = "Script request timed out."
+
+    except httpx.RequestError as exc:
+        result["message"] = f"Script request failed: {exc}"
+
+    return result
+
+
+# ==================================================
+# VIEWER DIAGNOSTICS
+# ==================================================
+
+def inspect_script_text(source, script_url):
+
+    lower = source.lower()
+
+    keywords = [
+        "pdf",
+        "pdfjs",
+        "pdf.js",
+        "iframe",
+        "viewer",
+        "document",
+        "application/pdf",
+        "contentdocument",
+        "contentwindow",
+    ]
+
+    found_keywords = [
+        word for word in keywords
+        if word in lower
+    ]
+
+    snippets = []
+
+    # Extract limited text around relevant terms.
+    # This is static text inspection only.
+    for match in re.finditer(
+        r"pdf|pdfjs|pdf\.js|iframe|viewer|document|application/pdf",
+        source,
+        re.IGNORECASE,
+    ):
+
+        start = max(0, match.start() - 100)
+        end = min(len(source), match.end() + 160)
+
+        snippet = source[start:end]
+        snippet = re.sub(r"\s+", " ", snippet).strip()
+
+        if snippet not in snippets:
+            snippets.append(snippet)
+
+        if len(snippets) >= 12:
+            break
+
+    pdf_candidates = extract_pdf_candidates(
+        source,
+        script_url,
+        "Explicit .pdf string in public JavaScript file"
+    )
+
+    return {
+        "keywords": found_keywords,
+        "snippets": snippets,
+        "pdf_candidates": pdf_candidates,
+    }
+
+
+# ==================================================
+# PDF VALIDATION
+# ==================================================
 
 async def validate_candidate(url):
 
@@ -241,6 +394,10 @@ async def validate_candidate(url):
         "downloadable": False,
         "message": "",
     }
+
+    if not allowed_url(url):
+        result["message"] = "URL outside permitted IBPS domain."
+        return result
 
     try:
         async with httpx.AsyncClient(
@@ -306,9 +463,9 @@ async def validate_candidate(url):
     return result
 
 
-# --------------------------------------------------
-# MAIN WEB INTERFACE
-# --------------------------------------------------
+# ==================================================
+# WEB INTERFACE
+# ==================================================
 
 @app.get("/", response_class=HTMLResponse)
 async def home():
@@ -319,7 +476,7 @@ async def home():
 <head>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 
-<title>Universal Document Inspector</title>
+<title>Universal Document Inspector v3</title>
 
 <style>
 body {
@@ -331,7 +488,7 @@ body {
 }
 
 .container {
-    max-width: 850px;
+    max-width: 900px;
     margin: auto;
     background: white;
     padding: 22px;
@@ -339,7 +496,7 @@ body {
     box-shadow: 0 3px 16px #0001;
 }
 
-h2 { color: #263c70; }
+h2, h3 { color: #263c70; }
 
 input {
     box-sizing: border-box;
@@ -393,6 +550,15 @@ button:disabled {
     color: #687386;
     font-size: 13px;
 }
+
+pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    background: #f3f5f9;
+    padding: 10px;
+    border-radius: 7px;
+    font-size: 12px;
+}
 </style>
 </head>
 
@@ -400,10 +566,11 @@ button:disabled {
 
 <div class="container">
 
-<h2>Universal Document Inspector</h2>
+<h2>Universal Document Inspector v3</h2>
 
 <p>
-Inspect publicly accessible IBPS pages and verify PDF resources.
+Inspect publicly accessible IBPS pages, verify PDF resources
+and diagnose publicly referenced viewer scripts.
 </p>
 
 <input
@@ -441,7 +608,8 @@ async function inspectPage() {
         return;
     }
 
-    out.textContent = "Inspecting page and validating PDF candidates...";
+    out.textContent =
+        "Inspecting page, viewer scripts and PDF candidates...";
 
     try {
 
@@ -499,13 +667,11 @@ async function inspectPage() {
         output += `<h3>Verified PDF files (${verified.length})</h3>`;
 
         if (verified.length === 0) {
-
             output += `
             <div class="item">
                 <span class="bad">
                 No publicly accessible PDF found.
                 </span>
-
                 <p class="small">
                 No candidate returned a verified PDF signature.
                 </p>
@@ -514,58 +680,35 @@ async function inspectPage() {
         }
 
         verified.forEach((candidate, index) => {
-
             output += `
             <div class="item">
-
                 <b>Verified PDF ${index + 1}</b><br>
-
-                <span class="good">
-                PDF signature verified
-                </span><br>
-
-                <span class="small">
-                ${escapeHtml(candidate.url)}
-                </span><br>
-
+                <span class="good">PDF signature verified</span><br>
+                <span class="small">${escapeHtml(candidate.url)}</span><br>
                 <button onclick="downloadUrl('${encodeURIComponent(candidate.url)}')">
                 Download original PDF
                 </button>
-
             </div>
             `;
-
         });
 
         output += `<h3>Rejected candidates (${rejected.length})</h3>`;
 
         rejected.forEach((candidate, index) => {
-
             output += `
             <div class="item">
-
                 <b>Rejected candidate ${index + 1}</b><br>
-
-                <span class="bad">
-                ${escapeHtml(candidate.message)}
-                </span><br>
-
+                <span class="bad">${escapeHtml(candidate.message)}</span><br>
                 <span class="small">
                 HTTP: ${escapeHtml(candidate.status)}
                 | Type: ${escapeHtml(candidate.content_type)}
                 </span><br>
-
-                <span class="small">
-                ${escapeHtml(candidate.url)}
-                </span><br>
-
+                <span class="small">${escapeHtml(candidate.url)}</span><br>
                 <span class="small">
                 Source: ${escapeHtml(candidate.source)}
                 </span>
-
             </div>
             `;
-
         });
 
         output += `<h3>Viewer references</h3>`;
@@ -575,7 +718,6 @@ async function inspectPage() {
         output += `<p>${viewers.length} reference(s) found.</p>`;
 
         viewers.forEach(viewer => {
-
             output += `
             <div class="item small">
                 ${escapeHtml(viewer.tag)}
@@ -585,7 +727,68 @@ async function inspectPage() {
                 ${escapeHtml(viewer.url)}
             </div>
             `;
+        });
 
+        output += `
+        <h3>Viewer Diagnostics</h3>
+        <p>
+        Public JavaScript files inspected:
+        ${escapeHtml(data.scripts_inspected)}
+        </p>
+        `;
+
+        const diagnostics = data.script_diagnostics || [];
+
+        if (diagnostics.length === 0) {
+            output += `
+            <div class="item">
+            No publicly referenced JavaScript files were inspected.
+            </div>
+            `;
+        }
+
+        diagnostics.forEach((script, index) => {
+
+            output += `
+            <div class="item">
+
+                <b>Script ${index + 1}</b><br>
+
+                <span class="${script.success ? "good" : "bad"}">
+                ${escapeHtml(script.message)}
+                </span><br>
+
+                <span class="small">
+                ${escapeHtml(script.url)}
+                </span><br>
+
+                <span class="small">
+                HTTP: ${escapeHtml(script.status)}
+                | Bytes inspected: ${escapeHtml(script.bytes_read)}
+                </span>
+
+                <p><b>Keywords detected:</b></p>
+
+                <span class="small">
+                ${escapeHtml(
+                    (script.keywords || []).join(", ") || "None"
+                )}
+                </span>
+
+                <p><b>Relevant source snippets:</b></p>
+            `;
+
+            const snippets = script.snippets || [];
+
+            if (snippets.length === 0) {
+                output += `<p class="small">No relevant snippets found.</p>`;
+            }
+
+            snippets.forEach(snippet => {
+                output += `<pre>${escapeHtml(snippet)}</pre>`;
+            });
+
+            output += `</div>`;
         });
 
         output += `
@@ -596,9 +799,7 @@ async function inspectPage() {
         out.innerHTML = output;
 
     } catch (error) {
-
         out.textContent = "Error: " + error.message;
-
     }
 }
 
@@ -614,9 +815,9 @@ function downloadUrl(url) {
 """)
 
 
-# --------------------------------------------------
+# ==================================================
 # INSPECTION API
-# --------------------------------------------------
+# ==================================================
 
 class InspectRequest(BaseModel):
     url: str
@@ -641,6 +842,8 @@ async def inspect(request: InspectRequest):
             "protected_markers": [],
             "pdf_candidates": [],
             "viewer_references": [],
+            "script_diagnostics": [],
+            "scripts_inspected": 0,
             "message": "The requested page returned an actual PDF.",
         }
 
@@ -653,9 +856,50 @@ async def inspect(request: InspectRequest):
 
     candidates = (
         parser.candidates
-        + extract_script_candidates(source, str(page.url))
+        + extract_pdf_candidates(
+            source,
+            str(page.url),
+            "Explicit .pdf string in page source"
+        )
     )
 
+    script_diagnostics = []
+
+    # Inspect only publicly referenced scripts from the page.
+    for script_url in parser.scripts[:MAX_SCRIPTS]:
+
+        script = await fetch_script_text(script_url)
+
+        if not script["success"]:
+            script_diagnostics.append({
+                "url": script_url,
+                "status": script["status"],
+                "bytes_read": script["bytes_read"],
+                "success": False,
+                "message": script["message"],
+                "keywords": [],
+                "snippets": [],
+            })
+            continue
+
+        analysis = inspect_script_text(
+            script["text"],
+            script_url
+        )
+
+        script_diagnostics.append({
+            "url": script_url,
+            "status": script["status"],
+            "bytes_read": script["bytes_read"],
+            "success": True,
+            "message": script["message"],
+            "keywords": analysis["keywords"],
+            "snippets": analysis["snippets"],
+        })
+
+        candidates.extend(analysis["pdf_candidates"])
+
+    # Deduplicate candidate URLs.
     unique = {}
 
     for item in candidates:
@@ -729,7 +973,14 @@ async def inspect(request: InspectRequest):
 
         "viewer_references": parser.viewer_refs[:30],
 
-        "script_files": parser.scripts[:30],
+        "script_files": parser.scripts[:MAX_SCRIPTS],
+
+        "script_diagnostics": script_diagnostics,
+
+        "scripts_inspected": sum(
+            1 for item in script_diagnostics
+            if item["success"]
+        ),
 
         "html_bytes_inspected": len(raw),
 
@@ -738,9 +989,9 @@ async def inspect(request: InspectRequest):
     }
 
 
-# --------------------------------------------------
+# ==================================================
 # ORIGINAL PDF DOWNLOAD API
-# --------------------------------------------------
+# ==================================================
 
 @app.get("/api/download")
 async def download(url: str):
@@ -770,28 +1021,24 @@ async def download(url: str):
         )
 
     if not allowed_url(str(response.url)):
-
         raise HTTPException(
             status_code=400,
             detail="Redirect outside IBPS domain rejected."
         )
 
     if response.status_code != 200:
-
         raise HTTPException(
             status_code=response.status_code,
             detail=f"Server returned HTTP {response.status_code}."
         )
 
     if not response.content.startswith(b"%PDF-"):
-
         raise HTTPException(
             status_code=415,
             detail="The server did not return a verified PDF file."
         )
 
     if len(response.content) > MAX_BYTES:
-
         raise HTTPException(
             status_code=413,
             detail="PDF exceeds the configured size limit."
@@ -816,14 +1063,14 @@ async def download(url: str):
     )
 
 
-# --------------------------------------------------
+# ==================================================
 # HEALTH CHECK
-# --------------------------------------------------
+# ==================================================
 
 @app.get("/health")
 async def health():
 
     return {
         "status": "ok",
-        "service": "Universal Document Inspector"
+        "service": "Universal Document Inspector v3"
     }
