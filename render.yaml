@@ -1,6 +1,0 @@
-services:
-  - type: web
-    name: ibps-pdf-extractor
-    runtime: docker
-    plan: free
-    healthCheckPath: /health
