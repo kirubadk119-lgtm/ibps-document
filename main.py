@@ -8,7 +8,7 @@ import zipfile
 
 from html import escape
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse, unquote
+from urllib.parse import urljoin, urlparse, unquote, urlunparse
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
@@ -17,13 +17,14 @@ from pydantic import BaseModel
 from pypdf import PdfReader
 
 
-APP_VERSION = "3.5"
+APP_VERSION = "3.6"
 
 ALLOWED_HOSTS = {"ibps.in", "www.ibps.in"}
 MAX_HTML_BYTES = 5 * 1024 * 1024
 MAX_PDF_BYTES = 40 * 1024 * 1024
 MAX_BATCH_FILES = 20
-TIMEOUT = httpx.Timeout(25.0, connect=12.0)
+
+TIMEOUT = httpx.Timeout(30.0, connect=15.0)
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -38,12 +39,13 @@ app = FastAPI(
 
 
 # =========================================================
-# SECURITY AND PUBLIC RESOURCE FETCHING
+# URL VALIDATION AND HOSTNAME FALLBACK
 # =========================================================
 
 def allowed_url(url: str) -> bool:
     try:
         parsed = urlparse(url)
+
         return (
             parsed.scheme == "https"
             and parsed.hostname in ALLOWED_HOSTS
@@ -54,17 +56,64 @@ def allowed_url(url: str) -> bool:
         return False
 
 
-async def fetch_public(
+def alternate_hostname(url: str):
+    """
+    Return the same public resource using the other official
+    IBPS hostname. Path and query remain unchanged.
+    """
+
+    parsed = urlparse(url)
+
+    if parsed.hostname == "www.ibps.in":
+        new_netloc = "ibps.in"
+    elif parsed.hostname == "ibps.in":
+        new_netloc = "www.ibps.in"
+    else:
+        return None
+
+    return urlunparse((
+        parsed.scheme,
+        new_netloc,
+        parsed.path,
+        parsed.params,
+        parsed.query,
+        parsed.fragment,
+    ))
+
+
+def candidate_host_urls(url: str, try_alternate=True):
+    urls = [url]
+
+    if try_alternate:
+        alternate = alternate_hostname(url)
+
+        if alternate and alternate not in urls:
+            urls.append(alternate)
+
+    return urls
+
+
+# =========================================================
+# PUBLIC RESOURCE FETCHER
+# =========================================================
+
+async def fetch_one_host(
     url: str,
-    max_bytes: int = MAX_HTML_BYTES,
+    max_bytes: int,
     attempts: int = 2
 ):
+    """
+    Each retry uses a new HTTP client and connection pool.
+    Every redirect is validated before it is followed.
+    """
+
     if not allowed_url(url):
-        raise ValueError("Only HTTPS resources on ibps.in are permitted.")
+        raise ValueError("URL is outside the permitted IBPS domain.")
 
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "*/*",
+        "Connection": "close",
     }
 
     last_error = None
@@ -74,7 +123,8 @@ async def fetch_public(
             async with httpx.AsyncClient(
                 timeout=TIMEOUT,
                 follow_redirects=False,
-                headers=headers
+                headers=headers,
+                trust_env=False
             ) as client:
 
                 current_url = url
@@ -88,7 +138,9 @@ async def fetch_public(
 
                     response = await client.get(current_url)
 
-                    if response.status_code in (301, 302, 303, 307, 308):
+                    if response.status_code in (
+                        301, 302, 303, 307, 308
+                    ):
                         location = response.headers.get("location")
 
                         if not location:
@@ -112,21 +164,88 @@ async def fetch_public(
                 return {
                     "status_code": response.status_code,
                     "url": str(response.url),
-                    "content_type": response.headers.get("content-type", ""),
+                    "content_type": response.headers.get(
+                        "content-type", ""
+                    ),
                     "content": body,
+                    "attempted_url": url,
+                    "error": None,
                 }
 
         except Exception as exc:
             last_error = str(exc)
 
             if attempt + 1 < attempts:
-                await asyncio.sleep(1)
+                await asyncio.sleep(1.2)
 
-    raise ValueError(last_error or "Unable to fetch public resource.")
+    return {
+        "status_code": None,
+        "url": url,
+        "content_type": None,
+        "content": None,
+        "attempted_url": url,
+        "error": last_error or "Connection failed.",
+    }
 
+
+async def fetch_public(
+    url: str,
+    max_bytes: int = MAX_HTML_BYTES,
+    attempts: int = 2,
+    try_alternate: bool = False
+):
+    """
+    Fetch a public IBPS resource.
+
+    For PDF candidates, try_alternate=True enables a second
+    attempt using the other official IBPS hostname.
+    """
+
+    if not allowed_url(url):
+        raise ValueError("Only HTTPS resources on ibps.in are permitted.")
+
+    attempts_log = []
+
+    host_urls = candidate_host_urls(
+        url,
+        try_alternate=try_alternate
+    )
+
+    for host_url in host_urls:
+        result = await fetch_one_host(
+            host_url,
+            max_bytes=max_bytes,
+            attempts=attempts
+        )
+
+        attempts_log.append({
+            "url": host_url,
+            "status_code": result["status_code"],
+            "error": result["error"],
+        })
+
+        # A successful HTTP response is returned even if it is
+        # a 404. Do not hide a real HTTP result with another host.
+        if result["status_code"] is not None:
+            result["attempts"] = attempts_log
+            return result
+
+    return {
+        "status_code": None,
+        "url": url,
+        "content_type": None,
+        "content": None,
+        "error": "All permitted hostname attempts failed.",
+        "attempts": attempts_log,
+    }
+
+
+# =========================================================
+# PDF HELPERS
+# =========================================================
 
 def is_pdf(data: bytes) -> bool:
-    return data[:1024].find(b"%PDF-") >= 0
+    return bool(data) and data[:1024].find(b"%PDF-") >= 0
 
 
 def safe_filename(name: str) -> str:
@@ -158,11 +277,11 @@ def pdf_details(data: bytes, fallback_name: str):
 
         metadata = reader.metadata
 
-        if metadata:
-            title = metadata.title
+        if metadata and metadata.title:
+            title = str(metadata.title).strip()
 
-            if title and str(title).strip():
-                details["title"] = str(title).strip()
+            if title:
+                details["title"] = title
                 details["metadata_available"] = True
 
     except Exception as exc:
@@ -171,7 +290,7 @@ def pdf_details(data: bytes, fallback_name: str):
     return details
 
 
-def file_record(url: str, data: bytes, source: str):
+def file_record(url: str, data: bytes, source: str, served_url=None):
     filename = safe_filename(
         urlparse(url).path.split("/")[-1]
     )
@@ -180,6 +299,7 @@ def file_record(url: str, data: bytes, source: str):
 
     return {
         "url": url,
+        "served_url": served_url or url,
         "filename": filename,
         "title": details["title"],
         "page_count": details["page_count"],
@@ -193,7 +313,7 @@ def file_record(url: str, data: bytes, source: str):
 
 
 # =========================================================
-# HTML PARSER
+# HTML AND WORDPRESS PARSER
 # =========================================================
 
 class IBPSPageParser(HTMLParser):
@@ -244,7 +364,10 @@ class IBPSPageParser(HTMLParser):
 
         if "openpdf" in classes or "tenderpdf" in classes:
             self.pdf_elements.append({
-                "type": "openpdf" if "openpdf" in classes else "tenderpdf",
+                "type": (
+                    "openpdf" if "openpdf" in classes
+                    else "tenderpdf"
+                ),
                 "attributes": a,
             })
 
@@ -333,7 +456,7 @@ def extract_metadata_filenames(elements):
 
 
 # =========================================================
-# API MODELS
+# REQUEST MODELS
 # =========================================================
 
 class InspectRequest(BaseModel):
@@ -345,7 +468,7 @@ class DownloadAllRequest(BaseModel):
 
 
 # =========================================================
-# HOME PAGE — VISUAL DOWNLOAD MANAGER
+# HOME PAGE
 # =========================================================
 
 @app.get("/", response_class=HTMLResponse)
@@ -356,7 +479,7 @@ async def home():
 <html>
 <head>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>IBPS PDF Extractor v3.5</title>
+<title>IBPS PDF Extractor v3.6</title>
 
 <style>
 * { box-sizing: border-box; }
@@ -382,9 +505,7 @@ body {
     margin-bottom: 20px;
 }
 
-.header h2 {
-    margin: 0 0 8px;
-}
+.header h2 { margin: 0 0 8px; }
 
 .panel {
     background: white;
@@ -415,30 +536,15 @@ button, .download-link {
     display: inline-block;
 }
 
-button:disabled {
-    opacity: .5;
-    cursor: wait;
-}
+button:disabled { opacity: .5; cursor: wait; }
 
-.secondary {
-    background: #e9edf7;
-    color: #263e80;
-}
+.secondary { background: #e9edf7; color: #263e80; }
 
-.success {
-    color: #147a48;
-    font-weight: bold;
-}
+.success { color: #147a48; font-weight: bold; }
 
-.muted {
-    color: #6b7280;
-    font-size: 13px;
-}
+.muted { color: #6b7280; font-size: 13px; }
 
-#status {
-    margin-top: 14px;
-    white-space: pre-wrap;
-}
+#status { margin-top: 14px; white-space: pre-wrap; }
 
 .stats {
     display: grid;
@@ -478,6 +584,7 @@ button:disabled {
     font-size: 13px;
     line-height: 1.8;
     margin: 9px 0;
+    white-space: pre-line;
 }
 
 .pdf-actions {
@@ -486,9 +593,7 @@ button:disabled {
     gap: 8px;
 }
 
-details {
-    margin-top: 18px;
-}
+details { margin-top: 18px; }
 
 pre {
     white-space: pre-wrap;
@@ -499,9 +604,7 @@ pre {
     font-size: 12px;
 }
 
-.hidden {
-    display: none;
-}
+.hidden { display: none; }
 
 @media(max-width:600px) {
     body { padding: 12px; }
@@ -517,9 +620,7 @@ pre {
 <div class="header">
     <h2>IBPS PDF Extractor</h2>
     <div>Universal Document Inspector & Download Manager</div>
-    <div class="muted" style="color:#dbe5ff;margin-top:8px">
-        Version 3.5
-    </div>
+    <div style="color:#dbe5ff;margin-top:8px">Version 3.6</div>
 </div>
 
 <div class="panel">
@@ -530,7 +631,6 @@ pre {
     </p>
 
     <input id="url" type="url"
-      value="https://www.ibps.in/index.php/notification-under-crp-csa-xvi-23dec26/"
       placeholder="Paste IBPS notification page URL">
 
     <button id="inspectBtn" onclick="inspectPage()">
@@ -568,7 +668,7 @@ pre {
     <div class="panel">
         <h3>Verified Documents</h3>
         <p class="muted">
-            These files returned HTTP 200 and passed PDF signature verification.
+            Files below returned HTTP 200 and passed PDF signature verification.
         </p>
 
         <div id="pdfList"></div>
@@ -589,7 +689,6 @@ pre {
     </div>
 
 </div>
-
 </div>
 
 <script>
@@ -600,12 +699,6 @@ function formatSize(bytes) {
     if (bytes < 1024 * 1024)
         return (bytes / 1024).toFixed(1) + " KB";
     return (bytes / (1024 * 1024)).toFixed(2) + " MB";
-}
-
-function safeText(value) {
-    const element = document.createElement("span");
-    element.textContent = value || "";
-    return element.innerHTML;
 }
 
 async function inspectPage() {
@@ -620,7 +713,7 @@ async function inspectPage() {
     }
 
     button.disabled = true;
-    status.textContent = "Inspecting public page and validating PDF resources...";
+    status.textContent = "Inspecting page and checking public PDF resources...";
     results.classList.add("hidden");
 
     try {
@@ -656,11 +749,10 @@ async function inspectPage() {
         list.innerHTML = "";
 
         if (verifiedFiles.length === 0) {
-            list.innerHTML =
-                '<p class="muted">No verified public PDFs were found.</p>';
+            list.textContent = "No verified public PDFs were found.";
         }
 
-        verifiedFiles.forEach((file, index) => {
+        verifiedFiles.forEach(file => {
             const card = document.createElement("div");
             card.className = "pdf-card";
 
@@ -674,12 +766,12 @@ async function inspectPage() {
 
             const meta = document.createElement("div");
             meta.className = "pdf-meta";
-
             meta.textContent =
                 "Filename: " + file.filename +
                 "\\nFile size: " + formatSize(file.size_bytes) +
                 "\\nPages: " +
                 (file.page_count === null ? "Not available" : file.page_count) +
+                "\\nServed hostname: " + (new URL(file.served_url)).hostname +
                 "\\nSHA-256: " + file.sha256;
 
             const actions = document.createElement("div");
@@ -691,12 +783,10 @@ async function inspectPage() {
             download.href = "/api/download?url=" +
                 encodeURIComponent(file.url);
 
-            download.setAttribute("download", file.filename);
-
             const open = document.createElement("a");
             open.className = "download-link secondary";
             open.textContent = "Open Original";
-            open.href = file.url;
+            open.href = file.served_url;
             open.target = "_blank";
             open.rel = "noopener noreferrer";
 
@@ -723,9 +813,7 @@ async function inspectPage() {
             JSON.stringify(data, null, 2);
 
         results.classList.remove("hidden");
-
-        status.textContent =
-            "Inspection completed successfully.";
+        status.textContent = "Inspection completed.";
 
     } catch (error) {
         status.textContent = "Error: " + error.message;
@@ -744,7 +832,7 @@ async function downloadAll() {
     }
 
     button.disabled = true;
-    status.textContent = "Preparing ZIP file. Please wait...";
+    status.textContent = "Preparing ZIP file...";
 
     try {
         const response = await fetch("/api/download-all", {
@@ -772,8 +860,7 @@ async function downloadAll() {
         link.remove();
 
         URL.revokeObjectURL(objectUrl);
-
-        status.textContent = "ZIP download started successfully.";
+        status.textContent = "ZIP download started.";
 
     } catch (error) {
         status.textContent = "Download error: " + error.message;
@@ -782,14 +869,13 @@ async function downloadAll() {
     }
 }
 </script>
-
 </body>
 </html>
 """
 
 
 # =========================================================
-# HEALTH CHECK
+# HEALTH
 # =========================================================
 
 @app.get("/health")
@@ -816,18 +902,19 @@ async def inspect_page(request: InspectRequest):
             detail="Only HTTPS URLs on ibps.in are permitted."
         )
 
-    try:
-        page_response = await fetch_public(
-            page_url,
-            max_bytes=MAX_HTML_BYTES
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+    page_response = await fetch_public(
+        page_url,
+        max_bytes=MAX_HTML_BYTES,
+        try_alternate=True
+    )
 
     if page_response["status_code"] != 200:
         raise HTTPException(
             status_code=502,
-            detail=f"Page returned HTTP {page_response['status_code']}."
+            detail=(
+                "Page could not be loaded. "
+                + str(page_response.get("error"))
+            )
         )
 
     if "html" not in page_response["content_type"].lower():
@@ -853,6 +940,7 @@ async def inspect_page(request: InspectRequest):
             "final_url": final_url,
             "http_status": page_response["status_code"],
             "content_type": page_response["content_type"],
+            "connection_attempts": page_response.get("attempts", []),
         },
         "wordpress_api": {
             "detected": False,
@@ -905,7 +993,8 @@ async def inspect_page(request: InspectRequest):
         try:
             api_response = await fetch_public(
                 api_url,
-                max_bytes=MAX_HTML_BYTES
+                max_bytes=MAX_HTML_BYTES,
+                try_alternate=True
             )
 
             result["wordpress_api"]["http_status"] = (
@@ -977,13 +1066,15 @@ async def inspect_page(request: InspectRequest):
         try:
             script_response = await fetch_public(
                 script_url,
-                max_bytes=MAX_HTML_BYTES
+                max_bytes=MAX_HTML_BYTES,
+                try_alternate=True
             )
 
             if script_response["status_code"] != 200:
                 result["public_javascript"]["errors"].append({
                     "url": script_url,
                     "status": script_response["status_code"],
+                    "error": script_response.get("error"),
                 })
                 continue
 
@@ -1016,7 +1107,8 @@ async def inspect_page(request: InspectRequest):
         try:
             custom_response = await fetch_public(
                 custom_js_url,
-                max_bytes=MAX_HTML_BYTES
+                max_bytes=MAX_HTML_BYTES,
+                try_alternate=True
             )
 
             if custom_response["status_code"] == 200:
@@ -1047,7 +1139,7 @@ async def inspect_page(request: InspectRequest):
     result["public_javascript"]["paths"] = discovered_paths
 
     # -----------------------------------------------------
-    # Construct candidates from public metadata + paths
+    # Candidates from public metadata and public paths
     # -----------------------------------------------------
 
     for item in result["wordpress_api"]["metadata_filenames"]:
@@ -1078,7 +1170,7 @@ async def inspect_page(request: InspectRequest):
                 })
 
     # -----------------------------------------------------
-    # Validate candidate resources
+    # Candidate validation with hostname fallback
     # -----------------------------------------------------
 
     unique_candidates = []
@@ -1103,33 +1195,50 @@ async def inspect_page(request: InspectRequest):
             "content_type": None,
             "is_pdf": False,
             "size_bytes": None,
+            "served_url": None,
+            "attempts": [],
             "message": None,
         }
 
         try:
             response = await fetch_public(
                 url,
-                max_bytes=MAX_PDF_BYTES
+                max_bytes=MAX_PDF_BYTES,
+                attempts=2,
+                try_alternate=True
             )
 
             check["http_status"] = response["status_code"]
             check["content_type"] = response["content_type"]
-            check["size_bytes"] = len(response["content"])
+            check["served_url"] = response.get("url")
+            check["attempts"] = response.get("attempts", [])
+
+            if response["content"] is not None:
+                check["size_bytes"] = len(response["content"])
 
             if (
                 response["status_code"] == 200
                 and is_pdf(response["content"])
             ):
                 check["is_pdf"] = True
-                check["message"] = "Verified PDF signature."
-
-                record = file_record(
-                    url,
-                    response["content"],
-                    candidate["source"]
+                check["message"] = (
+                    "Verified PDF: HTTP 200 and PDF signature confirmed."
                 )
 
-                result["verified_pdfs"].append(record)
+                result["verified_pdfs"].append(
+                    file_record(
+                        url,
+                        response["content"],
+                        candidate["source"],
+                        served_url=response["url"]
+                    )
+                )
+
+            elif response["status_code"] is None:
+                check["message"] = (
+                    "Connection failed on permitted hostnames: "
+                    + str(response.get("attempts", []))
+                )
 
             elif response["status_code"] != 200:
                 check["message"] = (
@@ -1138,7 +1247,7 @@ async def inspect_page(request: InspectRequest):
 
             else:
                 check["message"] = (
-                    "Response did not contain a PDF signature."
+                    "HTTP 200, but response did not contain a PDF signature."
                 )
 
         except Exception as exc:
@@ -1169,7 +1278,7 @@ async def inspect_page(request: InspectRequest):
 
 
 # =========================================================
-# INDIVIDUAL VERIFIED PDF DOWNLOAD
+# INDIVIDUAL PDF DOWNLOAD
 # =========================================================
 
 @app.get("/api/download")
@@ -1183,19 +1292,20 @@ async def download_pdf(
             detail="Only HTTPS URLs on ibps.in are permitted."
         )
 
-    try:
-        response = await fetch_public(
-            url,
-            max_bytes=MAX_PDF_BYTES
-        )
-
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+    response = await fetch_public(
+        url,
+        max_bytes=MAX_PDF_BYTES,
+        attempts=2,
+        try_alternate=True
+    )
 
     if response["status_code"] != 200:
         raise HTTPException(
             status_code=404,
-            detail=f"Resource returned HTTP {response['status_code']}."
+            detail=(
+                "PDF could not be fetched. "
+                + str(response.get("attempts", []))
+            )
         )
 
     data = response["content"]
@@ -1222,7 +1332,7 @@ async def download_pdf(
 
 
 # =========================================================
-# DOWNLOAD ALL VERIFIED PDFs AS ZIP
+# DOWNLOAD ALL VERIFIED PDFS AS ZIP
 # =========================================================
 
 @app.post("/api/download-all")
@@ -1263,7 +1373,9 @@ async def download_all(request: DownloadAllRequest):
             for url in urls:
                 response = await fetch_public(
                     url,
-                    max_bytes=MAX_PDF_BYTES
+                    max_bytes=MAX_PDF_BYTES,
+                    attempts=2,
+                    try_alternate=True
                 )
 
                 if response["status_code"] != 200:
