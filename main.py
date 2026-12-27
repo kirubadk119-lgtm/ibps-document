@@ -1,1154 +1,957 @@
 
 import asyncio
-import base64
-import html
+import hashlib
 import re
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse, unquote, parse_qs
+from urllib.parse import urljoin, urlparse, unquote
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Universal Document Inspector", version="3.3")
 
-ALLOWED_HOST = "ibps.in"
-MAX_REDIRECTS = 4
-MAX_PAGE_BYTES = 5 * 1024 * 1024
-MAX_SCRIPT_BYTES = 500 * 1024
-MAX_DOWNLOAD_BYTES = 30 * 1024 * 1024
-MAX_SCRIPTS = 8
-MAX_CANDIDATES = 30
-MAX_UPLOAD_REFERENCES = 100
-MAX_VIEWER_REFERENCES = 20
+APP_VERSION = "3.4"
 
-TIMEOUT = httpx.Timeout(20.0, connect=12.0)
-
-PROTECTED_MARKERS = [
-    "content is protected",
-    "content is protected !!",
-    "error: content is protected",
-]
-
-PDF_KEYWORDS = [
-    "pdf", "pdfjs", "pdf-viewer", "viewer",
-    "document", "iframe", "embed", "application/pdf",
-]
-
-CUSTOM_PDF_SCRIPT = "custompdf.js"
-
-UPLOAD_PATTERN = re.compile(
-    r"""(?i)(?:https?:)?//[^\s"'<>\\]*?/wp-content/uploads/[^\s"'<>\\]+"""
-    r"""|(?:/wp-content/uploads/[^\s"'<>\\]+)"""
+ALLOWED_HOSTS = {"ibps.in", "www.ibps.in"}
+MAX_HTML_BYTES = 5 * 1024 * 1024
+MAX_PDF_BYTES = 40 * 1024 * 1024
+TIMEOUT = httpx.Timeout(25.0, connect=12.0)
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
 )
 
-PDF_PATTERN = re.compile(
-    r"""(?i)(?:https?:)?//[^\s"'<>\\]+?\.pdf(?:\?[^\s"'<>\\]*)?"""
-    r"""|(?:["'])([^"']+?\.pdf(?:\?[^"']*)?)(?:["'])"""
+app = FastAPI(
+    title="IBPS PDF Extractor",
+    version=APP_VERSION
 )
 
 
-class InspectRequest(BaseModel):
-    url: str
+# ---------------------------------------------------------
+# SECURITY AND FETCHING
+# ---------------------------------------------------------
 
-
-def allowed_url(url):
+def allowed_url(url: str) -> bool:
     try:
         parsed = urlparse(url)
-        host = (parsed.hostname or "").lower()
         return (
             parsed.scheme == "https"
-            and (host == ALLOWED_HOST or host.endswith("." + ALLOWED_HOST))
+            and parsed.hostname in ALLOWED_HOSTS
+            and not parsed.username
+            and not parsed.password
         )
     except Exception:
         return False
 
 
-def clean_url(url, base_url):
-    if not url:
-        return None
+async def fetch_public(
+    url: str,
+    max_bytes: int = MAX_HTML_BYTES,
+    attempts: int = 2
+):
+    """
+    Fetch only publicly accessible HTTPS resources on ibps.in.
+    Redirects are checked individually.
+    """
 
-    url = html.unescape(str(url).strip()).strip("\"'")
+    if not allowed_url(url):
+        raise ValueError("URL is outside the permitted IBPS domain.")
 
-    if url.startswith("//"):
-        url = "https:" + url
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "*/*",
+    }
 
-    absolute = urljoin(base_url, url)
-
-    if not allowed_url(absolute):
-        return None
-
-    return urlparse(absolute)._replace(fragment="").geturl()
-
-
-async def fetch_public(client, url, max_bytes, retries=0):
     last_error = None
 
-    for attempt in range(retries + 1):
-        current_url = url
-
+    for attempt in range(attempts):
         try:
-            if not allowed_url(current_url):
-                return {"ok": False, "error": "URL outside permitted domain."}
+            async with httpx.AsyncClient(
+                timeout=TIMEOUT,
+                follow_redirects=False,
+                headers=headers
+            ) as client:
 
-            for _ in range(MAX_REDIRECTS + 1):
-                async with client.stream(
-                    "GET",
-                    current_url,
-                    follow_redirects=False,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (compatible; PublicDocumentInspector/3.3)",
-                        "Accept": "*/*",
-                    },
-                ) as response:
+                current_url = url
+                response = None
+
+                for _ in range(6):
+                    if not allowed_url(current_url):
+                        raise ValueError(
+                            "Redirect destination is outside the permitted domain."
+                        )
+
+                    response = await client.get(
+                        current_url,
+                        headers=headers
+                    )
 
                     if response.status_code in (301, 302, 303, 307, 308):
                         location = response.headers.get("location")
 
                         if not location:
-                            return {
-                                "ok": False,
-                                "status": response.status_code,
-                                "error": "Redirect without location.",
-                            }
+                            break
 
-                        next_url = clean_url(location, current_url)
-
-                        if not next_url:
-                            return {
-                                "ok": False,
-                                "status": response.status_code,
-                                "error": "Redirect outside permitted domain.",
-                            }
-
-                        current_url = next_url
+                        current_url = urljoin(current_url, location)
                         continue
 
-                    if response.status_code != 200:
-                        return {
-                            "ok": False,
-                            "status": response.status_code,
-                            "final_url": current_url,
-                            "error": f"HTTP {response.status_code}",
-                        }
+                    break
 
-                    content_length = response.headers.get("content-length")
+                if response is None:
+                    raise ValueError("No HTTP response received.")
 
-                    if content_length:
-                        try:
-                            if int(content_length) > max_bytes:
-                                return {
-                                    "ok": False,
-                                    "error": "Resource exceeds size limit.",
-                                }
-                        except ValueError:
-                            pass
+                body = response.content
 
-                    data = bytearray()
+                if len(body) > max_bytes:
+                    raise ValueError(
+                        f"Response exceeded the {max_bytes} byte limit."
+                    )
 
-                    async for chunk in response.aiter_bytes():
-                        data.extend(chunk)
+                return {
+                    "status_code": response.status_code,
+                    "url": str(response.url),
+                    "content_type": response.headers.get(
+                        "content-type", ""
+                    ),
+                    "content": body,
+                    "headers": dict(response.headers),
+                }
 
-                        if len(data) > max_bytes:
-                            return {
-                                "ok": False,
-                                "error": "Resource exceeds size limit.",
-                            }
-
-                    return {
-                        "ok": True,
-                        "status": 200,
-                        "final_url": current_url,
-                        "content_type": response.headers.get("content-type", ""),
-                        "bytes": bytes(data),
-                        "size": len(data),
-                    }
-
-            return {"ok": False, "error": "Too many redirects."}
-
-        except (httpx.HTTPError, OSError) as exc:
+        except Exception as exc:
             last_error = str(exc)
 
-            if attempt < retries:
-                await asyncio.sleep(0.6 * (attempt + 1))
+            if attempt + 1 < attempts:
+                await asyncio.sleep(1.0)
 
-    return {
-        "ok": False,
-        "error": last_error or "Request failed.",
-        "attempts": retries + 1,
-    }
+    raise ValueError(last_error or "Unable to fetch public resource.")
 
 
-def is_pdf(data):
+def is_pdf(data: bytes) -> bool:
     return data[:1024].find(b"%PDF-") >= 0
 
 
-def decode_base64_reference(value):
-    """
-    Decode a Base64 value only when it is explicitly supplied
-    as a public viewer URL parameter.
-    """
+def safe_filename(name: str) -> str:
+    name = unquote(name or "document.pdf")
+    name = name.replace("\\", "/").split("/")[-1]
+    name = re.sub(r"[^A-Za-z0-9._() -]", "_", name)
+    name = name.strip(" .")
 
-    try:
-        value = unquote(value)
-        value += "=" * (-len(value) % 4)
+    if not name:
+        name = "document.pdf"
 
-        decoded = base64.b64decode(
-            value,
-            validate=True,
-        ).decode("utf-8", errors="replace")
+    if not name.lower().endswith(".pdf"):
+        name += ".pdf"
 
-        return decoded if decoded.startswith(("https://", "/")) else None
-
-    except Exception:
-        return None
+    return name[:150]
 
 
-class PageParser(HTMLParser):
+# ---------------------------------------------------------
+# HTML PARSER
+# ---------------------------------------------------------
+
+class IBPSPageParser(HTMLParser):
+
     def __init__(self):
-        super().__init__(convert_charrefs=True)
+        super().__init__()
 
-        self.scripts = []
-        self.viewer_refs = []
-        self.document_sources = []
-        self.text_parts = []
-        self.openpdf_elements = []
         self.links = []
+        self.iframes = []
+        self.embeds = []
+        self.objects = []
+        self.scripts = []
+        self.stylesheets = []
+        self.forms = []
+        self.pdf_elements = []
+        self.special_elements = []
 
-        self.current_openpdf = None
+        self.page_classes = []
+        self.current_script = False
+        self.script_buffer = []
+
+        self.current_special = None
 
     def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
+        a = dict(attrs)
 
-        if tag == "script" and attrs.get("src"):
-            self.scripts.append(attrs["src"])
+        if tag == "body":
+            self.page_classes = a.get("class", "").split()
 
-        if tag in ("iframe", "embed", "object"):
-            source = (
-                attrs.get("src")
-                or attrs.get("data")
-                or attrs.get("data-src")
-            )
+        if tag == "a":
+            href = a.get("href")
+            if href:
+                self.links.append({
+                    "href": href,
+                    "text": a.get("title", ""),
+                    "download": a.get("download", ""),
+                })
 
-            self.document_sources.append({
-                "tag": tag,
-                "source": source,
-                "type": attrs.get("type", ""),
-                "title": attrs.get("title", ""),
+        if tag == "iframe":
+            self.iframes.append({
+                "src": a.get("src", ""),
+                "id": a.get("id", ""),
+                "name": a.get("name", ""),
+                "title": a.get("title", ""),
             })
 
-            for key in ("src", "data", "data-src"):
-                if attrs.get(key):
-                    self.viewer_refs.append({
-                        "tag": tag,
-                        "attribute": key,
-                        "value": attrs[key],
-                    })
-
-        if tag == "link" and attrs.get("href"):
-            self.viewer_refs.append({
-                "tag": "link",
-                "attribute": "href",
-                "value": attrs["href"],
+        if tag == "embed":
+            self.embeds.append({
+                "src": a.get("src", ""),
+                "type": a.get("type", ""),
             })
 
-        if tag == "a" and attrs.get("href"):
-            self.links.append(attrs["href"])
+        if tag == "object":
+            self.objects.append({
+                "data": a.get("data", ""),
+                "type": a.get("type", ""),
+            })
 
-        classes = attrs.get("class", "").lower().split()
+        if tag == "script":
+            src = a.get("src")
+            if src:
+                self.scripts.append(src)
+            else:
+                self.current_script = True
+                self.script_buffer = []
 
-        if "openpdf" in classes or "tenderpdf" in classes:
-            self.current_openpdf = {
+        if tag == "link":
+            href = a.get("href", "")
+            rel = a.get("rel", "").lower()
+            if href and ("stylesheet" in rel or "alternate" in rel):
+                self.stylesheets.append({
+                    "href": href,
+                    "rel": rel,
+                    "type": a.get("type", ""),
+                })
+
+        if tag == "form":
+            self.forms.append({
+                "action": a.get("action", ""),
+                "method": a.get("method", ""),
+            })
+
+        element_id = a.get("id", "")
+
+        if element_id in (
+            "pdfNameD",
+            "protectPdfD",
+            "pdfNameT",
+            "protectPdfT"
+        ):
+            self.special_elements.append({
                 "tag": tag,
-                "class": attrs.get("class", ""),
-                "data": attrs.get("data"),
-                "href": attrs.get("href"),
-                "title": attrs.get("title"),
-                "id": attrs.get("id"),
-                "attributes": {
-                    key: value
-                    for key, value in attrs.items()
-                    if key.startswith("data-")
-                },
-            }
+                "id": element_id,
+                "title": a.get("title", ""),
+                "src": a.get("src", ""),
+                "name": a.get("name", ""),
+                "data": a.get("data", ""),
+                "attributes": a,
+            })
 
-            self.openpdf_elements.append(self.current_openpdf)
+        if "openpdf" in a.get("class", "").split():
+            self.pdf_elements.append({
+                "type": "openpdf",
+                "attributes": a,
+            })
+
+        if "tenderpdf" in a.get("class", "").split():
+            self.pdf_elements.append({
+                "type": "tenderpdf",
+                "attributes": a,
+            })
+
+        if tag not in ("script", "iframe", "embed", "object"):
+            if self.current_special:
+                self.current_special["text"] += ""
 
     def handle_data(self, data):
-        if data:
-            self.text_parts.append(data)
+        if self.current_script:
+            self.script_buffer.append(data)
 
     def handle_endtag(self, tag):
-        if self.current_openpdf and tag == self.current_openpdf["tag"]:
-            self.current_openpdf = None
+        if tag == "script" and self.current_script:
+            self.scripts.append({
+                "inline": "".join(self.script_buffer)
+            })
+            self.current_script = False
+            self.script_buffer = []
 
 
-def extract_pdf_strings(source, base_url):
+# ---------------------------------------------------------
+# URL AND PDF REFERENCE HELPERS
+# ---------------------------------------------------------
+
+def extract_pdf_urls(text: str, base_url: str):
     found = []
 
-    for match in PDF_PATTERN.finditer(source):
-        raw = match.group(0)
+    if not text:
+        return found
 
-        if raw.startswith(("'", '"')):
-            raw = raw[1:-1]
-
-        if raw.startswith("//"):
-            raw = "https:" + raw
-        elif raw.startswith("/"):
-            raw = urljoin(base_url, raw)
-
-        candidate = clean_url(raw, base_url)
-
-        if candidate and ".pdf" in unquote(candidate).lower():
-            if candidate not in found:
-                found.append(candidate)
-
-    return found
-
-
-def extract_upload_references(source, base_url):
-    found = []
-
-    for match in UPLOAD_PATTERN.finditer(source):
-        raw = match.group(0).rstrip(".,;)]}")
-
-        if raw.startswith("//"):
-            raw = "https:" + raw
-        elif raw.startswith("/"):
-            raw = urljoin(base_url, raw)
-
-        candidate = clean_url(raw, base_url)
-
-        if candidate and "/wp-content/uploads/" in urlparse(candidate).path.lower():
-            if candidate not in found:
-                found.append(candidate)
-
-    return found
-
-
-def make_snippets(source, keywords, limit=6):
-    lower = source.lower()
-    snippets = []
-
-    for keyword in keywords:
-        start = 0
-
-        while len(snippets) < limit:
-            index = lower.find(keyword, start)
-
-            if index < 0:
-                break
-
-            left = max(0, index - 130)
-            right = min(len(source), index + 230)
-
-            snippet = re.sub(r"\s+", " ", source[left:right]).strip()
-
-            if snippet and snippet not in snippets:
-                snippets.append(snippet)
-
-            start = index + len(keyword)
-
-        if len(snippets) >= limit:
-            break
-
-    return snippets
-
-
-async def inspect_script(client, script_url):
-    result = {
-        "url": script_url,
-        "status": "failed",
-        "attempts": 3,
-        "http_status": None,
-        "size": 0,
-        "error": None,
-        "pdf_related": False,
-        "custom_pdf_script": CUSTOM_PDF_SCRIPT in script_url.lower(),
-        "pdf_urls": [],
-        "upload_references": [],
-        "snippets": [],
-    }
-
-    fetched = await fetch_public(
-        client, script_url, MAX_SCRIPT_BYTES, retries=2
-    )
-
-    if not fetched["ok"]:
-        result["error"] = fetched.get("error", "Fetch failed.")
-        result["http_status"] = fetched.get("status")
-        return result
-
-    data = fetched["bytes"]
-    source = data.decode("utf-8", errors="replace")
-
-    result["status"] = "success"
-    result["http_status"] = fetched["status"]
-    result["size"] = len(data)
-
-    result["pdf_urls"] = extract_pdf_strings(source, script_url)
-    result["upload_references"] = extract_upload_references(
-        source, script_url
-    )
-
-    lower = source.lower()
-
-    result["matched_keywords"] = [
-        keyword for keyword in PDF_KEYWORDS if keyword in lower
+    patterns = [
+        r"""https?://[^\s"'<>]+?\.pdf(?:\?[^\s"'<>]*)?""",
+        r"""["']([^"'<>]+?\.pdf(?:\?[^"'<>]*)?)["']""",
+        r"""(?:href|src|data)\s*=\s*["']([^"']+?\.pdf(?:\?[^"']*)?)["']""",
     ]
 
-    result["pdf_related"] = bool(
-        result["pdf_urls"]
-        or any(k in lower for k in (
-            "pdfjs", "pdf-viewer", "application/pdf"
-        ))
-    )
+    for pattern in patterns:
+        for match in re.findall(pattern, text, flags=re.I):
+            value = match if isinstance(match, str) else match[0]
+            value = value.strip().rstrip("),;")
 
-    result["snippets"] = make_snippets(
-        source,
-        ["pdf", "pdfjs", "application/pdf", "viewer", "iframe", "uploads"],
-    )
+            absolute = urljoin(base_url, value)
 
-    return result
+            if allowed_url(absolute) and absolute not in found:
+                found.append(absolute)
+
+    return found
 
 
-async def validate_candidate(client, candidate, source):
-    fetched = await fetch_public(
-        client, candidate, MAX_DOWNLOAD_BYTES, retries=1
-    )
+def extract_wp_page_id(html: str, parser: IBPSPageParser):
+    """
+    Discover a WordPress page ID from public HTML metadata.
+    """
 
-    if not fetched["ok"]:
-        return {
-            "url": candidate,
-            "source": source,
-            "downloadable": False,
-            "status": fetched.get("status"),
-            "reason": fetched.get("error", "Fetch failed."),
-        }
+    patterns = [
+        r"page-id-(\d+)",
+        r"postid-(\d+)",
+        r"""wp-json/wp/v2/pages/(\d+)""",
+    ]
 
-    data = fetched["bytes"]
+    for pattern in patterns:
+        match = re.search(pattern, html, flags=re.I)
+        if match:
+            return match.group(1)
 
-    if not is_pdf(data):
-        return {
-            "url": candidate,
-            "source": source,
-            "downloadable": False,
-            "status": 200,
-            "reason": "HTTP 200, but response is not a verified PDF.",
-            "content_type": fetched.get("content_type", ""),
-        }
+    return None
 
-    return {
-        "url": candidate,
-        "final_url": fetched["final_url"],
-        "source": source,
-        "downloadable": True,
-        "status": 200,
-        "size": fetched["size"],
-        "content_type": fetched.get("content_type", ""),
+
+def extract_js_paths(js_text: str):
+    """
+    Read static public path declarations only.
+    JavaScript is never executed.
+    """
+
+    result = {}
+
+    names = {
+        "PDFPath": "career_pdf_path",
+        "TenderPDFPath": "tender_pdf_path",
+        "UPLOADEDFILEPath": "uploaded_file_path",
     }
 
-
-async def inspect_viewer(client, viewer_url):
-    result = {
-        "url": viewer_url,
-        "status": "failed",
-        "http_status": None,
-        "content_type": "",
-        "decoded_document_reference": None,
-        "error": None,
-    }
-
-    fetched = await fetch_public(
-        client, viewer_url, MAX_PAGE_BYTES, retries=1
-    )
-
-    if not fetched["ok"]:
-        result["error"] = fetched.get("error", "Viewer fetch failed.")
-        result["http_status"] = fetched.get("status")
-        return result
-
-    source = fetched["bytes"].decode("utf-8", errors="replace")
-    result["status"] = "success"
-    result["http_status"] = fetched["status"]
-    result["content_type"] = fetched.get("content_type", "")
-
-    parsed = urlparse(fetched["final_url"])
-    query = parse_qs(parsed.query)
-
-    encoded = query.get("pdfName", [None])[0]
-
-    if encoded:
-        result["decoded_document_reference"] = (
-            decode_base64_reference(encoded)
+    for variable, output_name in names.items():
+        pattern = (
+            r"""(?:var|let|const)\s+"""
+            + re.escape(variable)
+            + r"""\s*=\s*["']([^"']+)["']"""
         )
 
-    # Report only explicit document references visible in viewer HTML.
-    result["explicit_pdf_references"] = extract_pdf_strings(
-        source, fetched["final_url"]
-    )
+        match = re.search(pattern, js_text)
 
-    result["protected_marker_detected"] = any(
-        marker in source.lower() for marker in PROTECTED_MARKERS
-    )
+        if match:
+            result[output_name] = match.group(1)
 
     return result
+
+
+def find_filename_from_metadata(elements):
+    filenames = []
+
+    for element in elements:
+        element_id = element.get("id", "")
+        title = element.get("title", "")
+        data = element.get("data", "")
+
+        if element_id in ("pdfNameD", "pdfNameT"):
+            value = title or data
+
+            if value and value.lower().endswith(".pdf"):
+                filenames.append({
+                    "filename": safe_filename(value),
+                    "source": f"public HTML element #{element_id}",
+                })
+
+    return filenames
+
+
+# ---------------------------------------------------------
+# MAIN INSPECTION
+# ---------------------------------------------------------
+
+class InspectRequest(BaseModel):
+    url: str
 
 
 @app.get("/health")
 async def health():
-    return {"status": "healthy", "version": "3.3"}
+    return {
+        "status": "ok",
+        "application": "IBPS PDF Extractor",
+        "version": APP_VERSION,
+    }
 
 
 @app.get("/", response_class=HTMLResponse)
 async def home():
-    return HTML_PAGE
+    return """
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>IBPS PDF Extractor v3.4</title>
+        <style>
+            body {
+                font-family: Arial, sans-serif;
+                max-width: 900px;
+                margin: 35px auto;
+                padding: 0 18px;
+                background: #f5f6fa;
+                color: #202533;
+            }
+            .card {
+                background: white;
+                padding: 24px;
+                border-radius: 12px;
+                box-shadow: 0 3px 14px #0001;
+            }
+            input {
+                box-sizing: border-box;
+                width: 100%;
+                padding: 13px;
+                border: 1px solid #ccd1dc;
+                border-radius: 7px;
+                margin: 12px 0;
+                font-size: 15px;
+            }
+            button {
+                padding: 12px 20px;
+                border: 0;
+                background: #263d79;
+                color: white;
+                border-radius: 7px;
+                cursor: pointer;
+                font-size: 15px;
+            }
+            pre {
+                white-space: pre-wrap;
+                overflow-wrap: anywhere;
+                background: #f0f2f7;
+                padding: 15px;
+                border-radius: 8px;
+            }
+            .muted { color: #667085; }
+        </style>
+    </head>
+    <body>
+        <div class="card">
+            <h2>IBPS PDF Extractor</h2>
+            <p class="muted">Universal Document Inspector — Version 3.4</p>
+            <label>IBPS notification page URL</label>
+            <input id="url" type="url"
+              placeholder="https://www.ibps.in/index.php/notification-page/"
+              value="https://www.ibps.in/index.php/notification-under-crp-csa-xvi-23dec26/">
+            <button onclick="inspectPage()">Inspect Page</button>
+            <h3>Inspection Results</h3>
+            <pre id="result">Enter a public IBPS page URL and select Inspect Page.</pre>
+        </div>
+        <script>
+            async function inspectPage() {
+                const url = document.getElementById("url").value.trim();
+                const result = document.getElementById("result");
+
+                result.textContent = "Inspecting public page...";
+
+                try {
+                    const response = await fetch("/api/inspect", {
+                        method: "POST",
+                        headers: {"Content-Type": "application/json"},
+                        body: JSON.stringify({url})
+                    });
+
+                    const data = await response.json();
+
+                    if (!response.ok) {
+                        result.textContent = JSON.stringify(data, null, 2);
+                        return;
+                    }
+
+                    result.textContent = JSON.stringify(data, null, 2);
+
+                } catch (error) {
+                    result.textContent = "Error: " + error;
+                }
+            }
+        </script>
+    </body>
+    </html>
+    """
 
 
-@app.post("/inspect")
+@app.post("/api/inspect")
 async def inspect_page(request: InspectRequest):
-    target = request.url.strip()
 
-    if not allowed_url(target):
+    page_url = request.url.strip()
+
+    if not allowed_url(page_url):
         raise HTTPException(
             status_code=400,
-            detail="Only HTTPS pages on ibps.in and its subdomains are permitted.",
+            detail="Only HTTPS URLs on ibps.in are permitted."
         )
 
-    async with httpx.AsyncClient(
-        timeout=TIMEOUT,
-        verify=True,
-    ) as client:
+    try:
+        page_response = await fetch_public(
+            page_url,
+            max_bytes=MAX_HTML_BYTES
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
 
-        page = await fetch_public(
-            client, target, MAX_PAGE_BYTES, retries=1
+    if page_response["status_code"] != 200:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Page returned HTTP {page_response['status_code']}."
         )
 
-        if not page["ok"]:
-            raise HTTPException(
-                status_code=502,
-                detail=page.get("error", "Unable to fetch page."),
+    content_type = page_response["content_type"].lower()
+
+    if "html" not in content_type:
+        raise HTTPException(
+            status_code=400,
+            detail="The supplied URL did not return an HTML page."
+        )
+
+    html = page_response["content"].decode(
+        "utf-8", errors="replace"
+    )
+
+    parser = IBPSPageParser()
+    parser.feed(html)
+
+    final_page_url = page_response["url"]
+
+    result = {
+        "application": "IBPS PDF Extractor",
+        "version": APP_VERSION,
+        "page": {
+            "requested_url": page_url,
+            "final_url": final_page_url,
+            "http_status": page_response["status_code"],
+            "content_type": page_response["content_type"],
+        },
+        "wordpress_api": {
+            "detected": False,
+            "page_id": None,
+            "api_url": None,
+            "http_status": None,
+            "metadata_filenames": [],
+            "metadata_elements": [],
+            "error": None,
+        },
+        "public_javascript": {
+            "scripts_found": 0,
+            "scripts_checked": 0,
+            "paths": {},
+            "errors": [],
+        },
+        "page_elements": {
+            "iframes": parser.iframes,
+            "embeds": parser.embeds,
+            "objects": parser.objects,
+            "pdf_buttons": parser.pdf_elements,
+            "special_elements": parser.special_elements,
+            "forms": parser.forms,
+            "page_classes": parser.page_classes,
+        },
+        "protected_content_marker": bool(
+            re.search(
+                r"content\s+is\s+protected",
+                html,
+                flags=re.I
+            )
+        ),
+        "candidates": [],
+        "verified_pdfs": [],
+        "summary": {},
+    }
+
+    # -----------------------------------------------------
+    # 1. Public WordPress REST API inspection
+    # -----------------------------------------------------
+
+    page_id = extract_wp_page_id(html, parser)
+
+    result["wordpress_api"]["page_id"] = page_id
+
+    if page_id:
+        api_url = urljoin(
+            final_page_url,
+            f"/index.php/wp-json/wp/v2/pages/{page_id}"
+        )
+
+        result["wordpress_api"]["detected"] = True
+        result["wordpress_api"]["api_url"] = api_url
+
+        try:
+            api_response = await fetch_public(
+                api_url,
+                max_bytes=MAX_HTML_BYTES
             )
 
-        content_type = page.get("content_type", "").lower()
-
-        if "html" not in content_type and not page["bytes"].lstrip().startswith(b"<"):
-            raise HTTPException(
-                status_code=415,
-                detail="The supplied URL did not return HTML.",
+            result["wordpress_api"]["http_status"] = (
+                api_response["status_code"]
             )
 
-        page_source = page["bytes"].decode("utf-8", errors="replace")
+            if (
+                api_response["status_code"] == 200
+                and "json" in api_response["content_type"].lower()
+            ):
+                import json
 
-        parser = PageParser()
-        parser.feed(page_source)
-
-        combined_text = (
-            page_source + " " + " ".join(parser.text_parts)
-        ).lower()
-
-        protected = any(
-            marker in combined_text for marker in PROTECTED_MARKERS
-        )
-
-        pdf_candidates = {}
-        upload_candidates = {}
-
-        def add_pdf(url, source):
-            cleaned = clean_url(url, page["final_url"])
-
-            if cleaned and ".pdf" in unquote(cleaned).lower():
-                pdf_candidates.setdefault(cleaned, source)
-
-        def add_upload(url, source):
-            cleaned = clean_url(url, page["final_url"])
-
-            if cleaned and "/wp-content/uploads/" in urlparse(cleaned).path.lower():
-                upload_candidates.setdefault(cleaned, source)
-
-                if ".pdf" in urlparse(cleaned).path.lower():
-                    add_pdf(cleaned, source)
-
-        # Inspect page HTML.
-        for url in extract_pdf_strings(page_source, page["final_url"]):
-            add_pdf(url, "Explicit PDF URL in page HTML")
-
-        for url in extract_upload_references(page_source, page["final_url"]):
-            add_upload(url, "WordPress uploads reference in page HTML")
-
-        # Inspect actual document-bearing elements.
-        document_sources = []
-
-        for item in parser.document_sources:
-            raw = item.get("source")
-            absolute = clean_url(raw, page["final_url"]) if raw else None
-
-            if absolute:
-                add_upload(absolute, f"{item['tag']} source")
-                add_pdf(absolute, f"{item['tag']} source")
-
-            document_sources.append({
-                "tag": item["tag"],
-                "source": absolute or raw,
-                "type": item.get("type", ""),
-                "title": item.get("title", ""),
-            })
-
-        # Extract openpdf/tenderpdf data attributes.
-        openpdf_results = []
-
-        for item in parser.openpdf_elements:
-            raw_data = item.get("data")
-            raw_href = item.get("href")
-
-            data_url = None
-
-            if raw_data:
-                data_url = clean_url(raw_data, page["final_url"])
-
-                if not data_url:
-                    # It may be a filename rather than a complete URL.
-                    data_url = (
-                        urljoin(
-                            "https://www.ibps.in/wp-content/uploads/career_pdf/",
-                            raw_data
-                        )
-                        if not raw_data.startswith(("http://", "https://"))
-                        else None
+                api_data = json.loads(
+                    api_response["content"].decode(
+                        "utf-8", errors="replace"
                     )
+                )
 
-            href_url = clean_url(raw_href, page["final_url"]) if raw_href else None
+                rendered = (
+                    api_data.get("content", {}).get("rendered", "")
+                )
 
-            if data_url:
-                add_pdf(data_url, "openpdf/tenderpdf data attribute")
-                add_upload(data_url, "openpdf/tenderpdf data attribute")
+                api_parser = IBPSPageParser()
+                api_parser.feed(rendered)
 
-            if href_url:
-                add_pdf(href_url, "openpdf/tenderpdf href attribute")
-                add_upload(href_url, "openpdf/tenderpdf href attribute")
+                metadata_filenames = find_filename_from_metadata(
+                    api_parser.special_elements
+                )
 
-            openpdf_results.append({
-                "tag": item["tag"],
-                "class": item["class"],
-                "data_attribute": raw_data,
-                "resolved_data_reference": data_url,
-                "href": raw_href,
-                "resolved_href": href_url,
-                "title": item["title"],
-                "id": item["id"],
-                "data_attributes": item["attributes"],
-            })
+                result["wordpress_api"][
+                    "metadata_filenames"
+                ] = metadata_filenames
 
-        # Inspect publicly referenced JavaScript.
-        script_urls = []
+                result["wordpress_api"][
+                    "metadata_elements"
+                ] = api_parser.special_elements
 
-        for raw in parser.scripts:
-            absolute = clean_url(raw, page["final_url"])
+                # Also retain any PDF references explicitly present
+                # in the public rendered page content.
+                for pdf_url in extract_pdf_urls(
+                    rendered, final_page_url
+                ):
+                    result["candidates"].append({
+                        "url": pdf_url,
+                        "source": "public WordPress REST API rendered content",
+                    })
 
-            if absolute and absolute not in script_urls:
+            else:
+                result["wordpress_api"]["error"] = (
+                    "The REST API did not return a JSON page record."
+                )
+
+        except Exception as exc:
+            result["wordpress_api"]["error"] = str(exc)
+
+    else:
+        result["wordpress_api"]["error"] = (
+            "No WordPress page ID was discovered in the public HTML."
+        )
+
+    # -----------------------------------------------------
+    # 2. Inspect public JavaScript files
+    # -----------------------------------------------------
+
+    script_urls = []
+
+    for item in parser.scripts:
+        if isinstance(item, str):
+            absolute = urljoin(final_page_url, item)
+
+            if allowed_url(absolute) and absolute not in script_urls:
                 script_urls.append(absolute)
 
-        script_results = []
+    result["public_javascript"]["scripts_found"] = len(script_urls)
 
-        for script_url in script_urls[:MAX_SCRIPTS]:
-            result = await inspect_script(client, script_url)
-            script_results.append(result)
+    discovered_paths = {}
 
-            for url in result["pdf_urls"]:
-                add_pdf(url, "Explicit PDF URL in public JavaScript")
+    for script_url in script_urls[:12]:
+        try:
+            script_response = await fetch_public(
+                script_url,
+                max_bytes=MAX_HTML_BYTES
+            )
 
-            for url in result["upload_references"]:
-                add_upload(url, "WordPress uploads reference in public JavaScript")
+            if script_response["status_code"] != 200:
+                result["public_javascript"]["errors"].append({
+                    "url": script_url,
+                    "status": script_response["status_code"],
+                })
+                continue
 
-        # Inspect the public viewer endpoint only if it is explicitly referenced
-        # by the inspected public JavaScript.
-        viewer_url = clean_url("/pdfview.html", page["final_url"])
-        viewer_result = await inspect_viewer(client, viewer_url)
+            js_text = script_response["content"].decode(
+                "utf-8", errors="replace"
+            )
 
-        # Verify explicit PDF candidates.
-        verified = []
-        rejected = []
+            result["public_javascript"]["scripts_checked"] += 1
 
-        for candidate, source in list(pdf_candidates.items())[:MAX_CANDIDATES]:
-            result = await validate_candidate(client, candidate, source)
+            paths = extract_js_paths(js_text)
 
-            if result["downloadable"]:
-                verified.append(result)
-            else:
-                rejected.append(result)
+            for key, value in paths.items():
+                discovered_paths[key] = value
 
-        # Validate explicitly exposed uploads references.
-        upload_results = []
+            for pdf_url in extract_pdf_urls(
+                js_text, script_url
+            ):
+                result["candidates"].append({
+                    "url": pdf_url,
+                    "source": "explicit PDF reference in public JavaScript",
+                })
 
-        for candidate, source in list(upload_candidates.items())[:MAX_UPLOAD_REFERENCES]:
-            is_pdf_path = ".pdf" in urlparse(candidate).path.lower()
-
-            if is_pdf_path:
-                matching = next(
-                    (item for item in verified if item["url"] == candidate),
-                    None,
-                )
-                rejected_match = next(
-                    (item for item in rejected if item["url"] == candidate),
-                    None,
-                )
-
-                if matching:
-                    status = "verified_pdf"
-                    http_status = 200
-                    reason = "PDF signature verified."
-                    content_type = matching.get("content_type", "")
-                elif rejected_match:
-                    status = "rejected"
-                    http_status = rejected_match.get("status")
-                    reason = rejected_match.get("reason")
-                    content_type = rejected_match.get("content_type", "")
-                else:
-                    status = "not_checked"
-                    http_status = None
-                    reason = "Candidate limit reached."
-                    content_type = ""
-
-            else:
-                checked = await fetch_public(
-                    client, candidate, 2 * 1024 * 1024, retries=0
-                )
-
-                if checked["ok"]:
-                    status = "public_resource"
-                    http_status = 200
-                    reason = "Public resource fetched; not a PDF candidate."
-                    content_type = checked.get("content_type", "")
-                else:
-                    status = "unavailable"
-                    http_status = checked.get("status")
-                    reason = checked.get("error", "Fetch failed.")
-                    content_type = ""
-
-            upload_results.append({
-                "url": candidate,
-                "source": source,
-                "status": status,
-                "http_status": http_status,
-                "content_type": content_type,
-                "reason": reason,
+        except Exception as exc:
+            result["public_javascript"]["errors"].append({
+                "url": script_url,
+                "error": str(exc),
             })
 
-        return {
-            "version": "3.3",
-            "page": {
-                "requested_url": target,
-                "final_url": page["final_url"],
-                "http_status": page["status"],
-                "content_type": page.get("content_type", ""),
-                "size": page["size"],
-                "protected_marker_detected": protected,
-            },
-            "summary": {
-                "verified_pdf_count": len(verified),
-                "rejected_pdf_count": len(rejected),
-                "uploads_reference_count": len(upload_results),
-                "openpdf_elements_found": len(openpdf_results),
-                "scripts_attempted": len(script_results),
-                "scripts_successful": sum(
-                    1 for item in script_results if item["status"] == "success"
-                ),
-                "scripts_failed": sum(
-                    1 for item in script_results if item["status"] == "failed"
-                ),
-                "document_elements": len(document_sources),
-            },
-            "openpdf_elements": openpdf_results,
-            "viewer_diagnostics": viewer_result,
-            "verified_pdfs": verified,
-            "rejected_candidates": rejected,
-            "wordpress_uploads_references": upload_results,
-            "document_sources": document_sources,
-            "custom_pdf_script_diagnostics": [
-                item for item in script_results
-                if item["custom_pdf_script"]
-            ],
-            "script_diagnostics": script_results,
-            "notes": [
-                "Only publicly exposed document references are inspected.",
-                "No directory enumeration or filename guessing is performed.",
-                "JavaScript is inspected as text and never executed.",
-                "Only verified PDF bytes are downloadable.",
-                "Protected content is reported, not bypassed.",
-            ],
+    # Also inspect the publicly referenced custompdf.js if the
+    # page did not include it in its script list.
+    custom_js_url = urljoin(
+        final_page_url,
+        "/wp-content/themes/twentytwentythree/assets/js/custompdf.js"
+    )
+
+    if custom_js_url not in script_urls:
+        try:
+            custom_response = await fetch_public(
+                custom_js_url,
+                max_bytes=MAX_HTML_BYTES
+            )
+
+            if custom_response["status_code"] == 200:
+                custom_text = custom_response["content"].decode(
+                    "utf-8", errors="replace"
+                )
+
+                result["public_javascript"]["scripts_checked"] += 1
+
+                paths = extract_js_paths(custom_text)
+
+                for key, value in paths.items():
+                    discovered_paths[key] = value
+
+                for pdf_url in extract_pdf_urls(
+                    custom_text, custom_js_url
+                ):
+                    result["candidates"].append({
+                        "url": pdf_url,
+                        "source": "explicit PDF reference in public custompdf.js",
+                    })
+
+        except Exception as exc:
+            result["public_javascript"]["errors"].append({
+                "url": custom_js_url,
+                "error": str(exc),
+            })
+
+    result["public_javascript"]["paths"] = discovered_paths
+
+    # -----------------------------------------------------
+    # 3. Build candidates from explicit metadata + public path
+    # -----------------------------------------------------
+
+    metadata_filenames = result["wordpress_api"][
+        "metadata_filenames"
+    ]
+
+    for item in metadata_filenames:
+        filename = item["filename"]
+
+        for path_key in (
+            "career_pdf_path",
+            "tender_pdf_path",
+            "uploaded_file_path"
+        ):
+            folder = discovered_paths.get(path_key)
+
+            if not folder:
+                continue
+
+            candidate_url = urljoin(
+                final_page_url,
+                folder.rstrip("/") + "/" + filename
+            )
+
+            if allowed_url(candidate_url):
+                result["candidates"].append({
+                    "url": candidate_url,
+                    "source": (
+                        f"{item['source']} + public JavaScript "
+                        f"directory setting ({path_key})"
+                    ),
+                })
+
+    # -----------------------------------------------------
+    # 4. Validate each candidate using actual PDF signature
+    # -----------------------------------------------------
+
+    unique_candidates = []
+    seen = set()
+
+    for candidate in result["candidates"]:
+        url = candidate["url"]
+
+        if url not in seen and allowed_url(url):
+            seen.add(url)
+            unique_candidates.append(candidate)
+
+    result["candidates"] = unique_candidates
+
+    for candidate in unique_candidates[:20]:
+        url = candidate["url"]
+
+        validation = {
+            "url": url,
+            "source": candidate["source"],
+            "http_status": None,
+            "content_type": None,
+            "is_pdf": False,
+            "size_bytes": None,
+            "sha256": None,
+            "message": None,
         }
 
+        try:
+            response = await fetch_public(
+                url,
+                max_bytes=MAX_PDF_BYTES
+            )
 
-@app.get("/download")
-async def download_pdf(url: str):
+            validation["http_status"] = response["status_code"]
+            validation["content_type"] = response["content_type"]
+            validation["size_bytes"] = len(response["content"])
+
+            if (
+                response["status_code"] == 200
+                and is_pdf(response["content"])
+            ):
+                validation["is_pdf"] = True
+                validation["sha256"] = hashlib.sha256(
+                    response["content"]
+                ).hexdigest()
+                validation["message"] = (
+                    "Verified PDF: HTTP 200 and PDF signature found."
+                )
+
+                result["verified_pdfs"].append({
+                    "url": url,
+                    "filename": safe_filename(
+                        urlparse(url).path.split("/")[-1]
+                    ),
+                    "size_bytes": len(response["content"]),
+                    "sha256": validation["sha256"],
+                    "download_api": (
+                        "/api/download?url="
+                        + url
+                    ),
+                    "source": candidate["source"],
+                })
+
+            elif response["status_code"] != 200:
+                validation["message"] = (
+                    f"HTTP {response['status_code']}; not verified."
+                )
+
+            else:
+                validation["message"] = (
+                    "HTTP 200, but response does not contain a PDF signature."
+                )
+
+        except Exception as exc:
+            validation["message"] = str(exc)
+
+        result.setdefault("candidate_checks", []).append(validation)
+
+    # -----------------------------------------------------
+    # 5. Summary
+    # -----------------------------------------------------
+
+    result["summary"] = {
+        "candidate_count": len(unique_candidates),
+        "verified_pdf_count": len(result["verified_pdfs"]),
+        "rejected_or_unverified_count": (
+            len(result.get("candidate_checks", []))
+            - len(result["verified_pdfs"])
+        ),
+        "iframe_count": len(parser.iframes),
+        "pdf_button_count": len(parser.pdf_elements),
+        "special_element_count": len(parser.special_elements),
+        "javascript_found": len(script_urls),
+        "javascript_checked": (
+            result["public_javascript"]["scripts_checked"]
+        ),
+        "protected_marker_found": result[
+            "protected_content_marker"
+        ],
+    }
+
+    return result
+
+
+# ---------------------------------------------------------
+# DOWNLOAD ONLY A VERIFIED PUBLIC PDF
+# ---------------------------------------------------------
+
+@app.get("/api/download")
+async def download_pdf(
+    url: str = Query(..., description="Public IBPS PDF URL")
+):
+
     if not allowed_url(url):
         raise HTTPException(
             status_code=400,
-            detail="Only HTTPS URLs on ibps.in and its subdomains are permitted.",
+            detail="Only HTTPS URLs on ibps.in are permitted."
         )
 
-    async with httpx.AsyncClient(
-        timeout=TIMEOUT,
-        verify=True,
-    ) as client:
-        fetched = await fetch_public(
-            client, url, MAX_DOWNLOAD_BYTES, retries=1
+    try:
+        response = await fetch_public(
+            url,
+            max_bytes=MAX_PDF_BYTES
         )
 
-    if not fetched["ok"]:
+    except Exception as exc:
         raise HTTPException(
             status_code=502,
-            detail=fetched.get("error", "Download failed."),
+            detail=str(exc)
         )
 
-    data = fetched["bytes"]
+    if response["status_code"] != 200:
+        raise HTTPException(
+            status_code=404,
+            detail=f"PDF resource returned HTTP {response['status_code']}."
+        )
+
+    data = response["content"]
 
     if not is_pdf(data):
         raise HTTPException(
             status_code=415,
-            detail="Resource is not a verified PDF.",
+            detail=(
+                "The resource is not a verified PDF. "
+                "The server did not return a PDF signature."
+            )
         )
 
-    filename = unquote(
-        urlparse(fetched["final_url"]).path.split("/")[-1]
-    ) or "document.pdf"
-
-    filename = re.sub(r"[^A-Za-z0-9._-]", "_", filename)
+    filename = safe_filename(
+        urlparse(response["url"]).path.split("/")[-1]
+    )
 
     return StreamingResponse(
         iter([data]),
         media_type="application/pdf",
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Disposition": (
+                f'attachment; filename="{filename}"'
+            ),
             "Content-Length": str(len(data)),
-            "Cache-Control": "no-store",
-        },
-    )
-
-
-HTML_PAGE = r"""
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>IBPS Document Inspector v3.3</title>
-<style>
-* { box-sizing: border-box; }
-body {
-    margin: 0; padding: 20px; background: #f3f5fa;
-    color: #20283a; font-family: Arial, sans-serif;
-}
-.container { max-width: 1100px; margin: auto; }
-.panel {
-    background: white; padding: 22px; border-radius: 13px;
-    margin-bottom: 17px; box-shadow: 0 3px 15px rgba(0,0,0,.06);
-}
-h1 { margin-top: 0; font-size: 25px; }
-h2 { font-size: 19px; margin-top: 0; }
-input {
-    width: 100%; padding: 14px; border: 1px solid #ccd2df;
-    border-radius: 8px; font-size: 15px;
-}
-button {
-    margin-top: 12px; background: #283c82; color: white;
-    border: 0; padding: 13px 20px; border-radius: 8px;
-    font-size: 15px; cursor: pointer;
-}
-button:disabled { opacity: .6; cursor: wait; }
-.small { color: #687287; font-size: 13px; }
-.result {
-    border: 1px solid #e2e6ef; padding: 13px;
-    border-radius: 9px; margin: 10px 0; overflow-wrap: anywhere;
-}
-.good { border-left: 5px solid #21864c; }
-.bad { border-left: 5px solid #c34a4a; }
-.neutral { border-left: 5px solid #6876a5; }
-a { color: #234da0; }
-pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
-.hidden { display: none; }
-.grid {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
-    gap: 10px;
-}
-.metric { background: #f4f6fb; padding: 14px; border-radius: 9px; }
-.metric strong { display: block; font-size: 25px; margin-bottom: 5px; }
-</style>
-</head>
-<body>
-<div class="container">
-
-<div class="panel">
-<h1>Universal Document Inspector</h1>
-<p class="small">Version 3.3 — PDF viewer reference inspection</p>
-
-<input id="url" type="url"
-value="https://www.ibps.in/index.php/notification-under-crp-csa-xvi-23dec26/"
-placeholder="Enter official IBPS page URL">
-
-<button id="inspectBtn" onclick="inspectPage()">Inspect Page</button>
-
-<p class="small">
-Public IBPS resources only. No directory enumeration, access-control bypass
-or JavaScript execution.
-</p>
-<div id="status"></div>
-</div>
-
-<div id="results" class="hidden">
-
-<div class="panel">
-<h2>Inspection Summary</h2>
-<div id="metrics" class="grid"></div>
-<div id="pageInfo"></div>
-</div>
-
-<div class="panel">
-<h2>PDF Viewer Diagnostics</h2>
-<div id="viewer"></div>
-</div>
-
-<div class="panel">
-<h2>openpdf / tenderpdf Elements</h2>
-<div id="openpdf"></div>
-</div>
-
-<div class="panel">
-<h2>WordPress Uploads References</h2>
-<div id="uploads"></div>
-</div>
-
-<div class="panel">
-<h2>Verified PDF Files</h2>
-<div id="verified"></div>
-</div>
-
-<div class="panel">
-<h2>Rejected PDF Candidates</h2>
-<div id="rejected"></div>
-</div>
-
-<div class="panel">
-<h2>Actual Document Sources</h2>
-<div id="documents"></div>
-</div>
-
-<div class="panel">
-<h2>Custom PDF Script Diagnostics</h2>
-<div id="custom"></div>
-</div>
-
-<div class="panel">
-<h2>Public JavaScript Diagnostics</h2>
-<div id="scripts"></div>
-</div>
-
-</div>
-</div>
-
-<script>
-function esc(value) {
-    return String(value ?? "").replace(/[&<>"']/g, function(c) {
-        return {
-            "&": "&amp;", "<": "&lt;", ">": "&gt;",
-            '"': "&quot;", "'": "&#39;"
-        }[c];
-    });
-}
-
-function metric(label, value) {
-    return `<div class="metric">
-        <strong>${esc(value)}</strong>
-        <span>${esc(label)}</span>
-    </div>`;
-}
-
-function showList(target, items, emptyText, renderer) {
-    const el = document.getElementById(target);
-
-    if (!items || items.length === 0) {
-        el.innerHTML = `<p class="small">${esc(emptyText)}</p>`;
-        return;
-    }
-
-    el.innerHTML = items.map(renderer).join("");
-}
-
-async function inspectPage() {
-    const url = document.getElementById("url").value.trim();
-    const button = document.getElementById("inspectBtn");
-    const status = document.getElementById("status");
-
-    if (!url) {
-        status.textContent = "Enter a page URL.";
-        return;
-    }
-
-    button.disabled = true;
-    status.textContent = "Inspecting public resources...";
-    document.getElementById("results").classList.add("hidden");
-
-    try {
-        const response = await fetch("/inspect", {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({url})
-        });
-
-        const data = await response.json();
-
-        if (!response.ok) {
-            throw new Error(data.detail || "Inspection failed.");
+            "X-Content-SHA256": hashlib.sha256(data).hexdigest(),
         }
-
-        renderResults(data);
-        status.textContent = "Inspection completed.";
-    } catch (error) {
-        status.textContent = "Error: " + error.message;
-    } finally {
-        button.disabled = false;
-    }
-}
-
-function renderResults(data) {
-    document.getElementById("results").classList.remove("hidden");
-    const s = data.summary;
-
-    document.getElementById("metrics").innerHTML =
-        metric("Verified PDFs", s.verified_pdf_count) +
-        metric("Rejected PDFs", s.rejected_pdf_count) +
-        metric("Uploads references", s.uploads_reference_count) +
-        metric("openpdf elements", s.openpdf_elements_found) +
-        metric("Scripts attempted", s.scripts_attempted) +
-        metric("Scripts successful", s.scripts_successful) +
-        metric("Scripts failed", s.scripts_failed) +
-        metric("Document elements", s.document_elements);
-
-    document.getElementById("pageInfo").innerHTML = `
-        <div class="result neutral">
-        <b>Page:</b> ${esc(data.page.final_url)}<br>
-        <b>HTTP:</b> ${esc(data.page.http_status)}<br>
-        <b>Content type:</b> ${esc(data.page.content_type)}<br>
-        <b>Protected marker:</b>
-        ${data.page.protected_marker_detected ? "Yes" : "No"}
-        </div>`;
-
-    const v = data.viewer_diagnostics;
-
-    document.getElementById("viewer").innerHTML = `
-        <div class="result ${v.status === "success" ? "good" : "bad"}">
-        <b>Viewer URL:</b> ${esc(v.url)}<br>
-        <b>Status:</b> ${esc(v.status)}<br>
-        <b>HTTP:</b> ${esc(v.http_status ?? "Unavailable")}<br>
-        <b>Content type:</b> ${esc(v.content_type)}<br>
-        <b>Decoded document reference:</b>
-        <pre>${esc(v.decoded_document_reference || "Not present in viewer URL")}</pre>
-        <b>Explicit PDF references:</b>
-        <pre>${esc(JSON.stringify(v.explicit_pdf_references || [], null, 2))}</pre>
-        <b>Error:</b> ${esc(v.error || "None")}
-        </div>`;
-
-    showList(
-        "openpdf",
-        data.openpdf_elements,
-        "No openpdf or tenderpdf elements were found in the initial HTML.",
-        item => `<div class="result neutral">
-            <b>Element:</b> ${esc(item.tag)}<br>
-            <b>Class:</b> ${esc(item.class)}<br>
-            <b>Data attribute:</b> ${esc(item.data_attribute || "Not present")}<br>
-            <b>Resolved document reference:</b>
-            <pre>${esc(item.resolved_data_reference || "Not resolved")}</pre>
-            <b>Href:</b> ${esc(item.href || "Not present")}<br>
-            <b>Title:</b> ${esc(item.title || "")}<br>
-            <b>Other data attributes:</b>
-            <pre>${esc(JSON.stringify(item.data_attributes, null, 2))}</pre>
-        </div>`
-    );
-
-    showList(
-        "uploads",
-        data.wordpress_uploads_references,
-        "No explicitly exposed uploads references found.",
-        item => `<div class="result neutral">
-            <b>${esc(item.url)}</b><br>
-            <b>Source:</b> ${esc(item.source)}<br>
-            <b>Status:</b> ${esc(item.status)}<br>
-            <b>HTTP:</b> ${esc(item.http_status ?? "Unavailable")}<br>
-            <b>Content type:</b> ${esc(item.content_type || "Unknown")}<br>
-            ${esc(item.reason)}
-        </div>`
-    );
-
-    showList(
-        "verified",
-        data.verified_pdfs,
-        "No verified PDF files found.",
-        item => `<div class="result good">
-            <b>${esc(item.url)}</b><br>
-            <span class="small">${esc(item.source)} · ${esc(item.size)} bytes</span><br>
-            <a href="/download?url=${encodeURIComponent(item.url)}">
-            Download verified original PDF</a>
-        </div>`
-    );
-
-    showList(
-        "rejected",
-        data.rejected_candidates,
-        "No rejected PDF candidates.",
-        item => `<div class="result bad">
-            <b>${esc(item.url)}</b><br>
-            <span class="small">Source: ${esc(item.source)}</span><br>
-            <span class="small">HTTP: ${esc(item.status ?? "Unavailable")}</span><br>
-            <span class="small">${esc(item.reason)}</span>
-        </div>`
-    );
-
-    showList(
-        "documents",
-        data.document_sources,
-        "No iframe, embed or object source found.",
-        item => `<div class="result neutral">
-            <b>${esc(item.tag)}</b><br>
-            ${esc(item.source || "(No source attribute)")}
-        </div>`
-    );
-
-    showList(
-        "custom",
-        data.custom_pdf_script_diagnostics,
-        "custompdf.js not found.",
-        item => `<div class="result ${item.status === "success" ? "good" : "bad"}">
-            <b>${esc(item.url)}</b><br>
-            <b>Status:</b> ${esc(item.status)}<br>
-            <b>Error:</b> ${esc(item.error || "None")}<br>
-            <b>Uploads references:</b>
-            <pre>${esc(JSON.stringify(item.upload_references, null, 2))}</pre>
-            <b>PDF URLs:</b>
-            <pre>${esc(JSON.stringify(item.pdf_urls, null, 2))}</pre>
-            <b>Snippets:</b>
-            <pre>${esc(JSON.stringify(item.snippets, null, 2))}</pre>
-        </div>`
-    );
-
-    showList(
-        "scripts",
-        data.script_diagnostics,
-        "No public scripts inspected.",
-        item => `<div class="result ${item.status === "success" ? "good" : "bad"}">
-            <b>${esc(item.url)}</b><br>
-            <b>Status:</b> ${esc(item.status)}<br>
-            <b>HTTP:</b> ${esc(item.http_status ?? "Unavailable")}<br>
-            <b>PDF-related:</b> ${item.pdf_related ? "Yes" : "No"}<br>
-            <b>Error:</b> ${esc(item.error || "None")}<br>
-            <b>Uploads references:</b>
-            <pre>${esc(JSON.stringify(item.upload_references, null, 2))}</pre>
-            <b>PDF URLs:</b>
-            <pre>${esc(JSON.stringify(item.pdf_urls, null, 2))}</pre>
-        </div>`
-    );
-}
-</script>
-</body>
-</html>
-"""
+    )
